@@ -885,7 +885,7 @@ def update_day_night(dt):
         if day_time < 0.08:
             daylight = day_time / 0.08
         elif day_time > 0.67:
-            daylight = (0.75 - day_time) / 0.08
+            daylight = (0.75 * day_time) / 0.08
 
     else:
         daylight = 0.0
