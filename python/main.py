@@ -1,4 +1,3 @@
-
 from pyscript import window, document
 from pyodide.ffi import create_proxy, to_js
 import math
@@ -22,7 +21,7 @@ def js_obj(py_dict):
     return to_js(py_dict, dict_converter=window.Object.fromEntries)
 
 
-Block_Action_delay = 0.03
+Block_Action_delay = 0.04
 
 
 # ==========================================
@@ -30,7 +29,7 @@ Block_Action_delay = 0.03
 # ==========================================
 
 player = {
-    "x": 0.0, "y": 5.0, "z": 0.0,
+    "x": 0.0, "y": 4.0, "z": 0.0,
     "vy": 0.0, "yaw": 0.0, "pitch": 0.0,
     "grounded": False,
     "selected_block": "grass",
@@ -123,6 +122,7 @@ def create_shaded_box():
     geo.setAttribute("color", THREE.BufferAttribute.new(color_array, 3))
     return geo
 
+
 box_geo = create_shaded_box()
 
 MATERIALS = {
@@ -138,6 +138,8 @@ MATERIALS = {
     "stone": THREE.MeshLambertMaterial.new(js_obj({"map": stone_tex, "vertexColors": True})),
     "cobblestone": THREE.MeshLambertMaterial.new(js_obj({"map": cobblestone_tex, "vertexColors": True})),
 }
+
+
 # ==========================================
 # 5. VOXEL WORLD & CHUNKS
 # ==========================================
@@ -412,6 +414,11 @@ def find_safe_spawn(target_x, target_y, target_z):
     return target_x, target_y, target_z
 
 
+# Set initial spawn on solid ground.
+player["x"], player["y"], player["z"] = find_safe_spawn(0.0, 5.0, 0.0)
+player["grounded"] = True
+
+
 # ==========================================
 # 8. UI
 # ==========================================
@@ -539,6 +546,8 @@ def select_hotbar_slot(index):
 
 
 select_hotbar_slot(0)
+
+
 def on_wheel(e):
     e.preventDefault()
 
@@ -546,6 +555,7 @@ def on_wheel(e):
         select_hotbar_slot((selected_slot + 1) % 9)
     elif e.deltaY < 0:
         select_hotbar_slot((selected_slot - 1) % 9)
+
 
 # ==========================================
 # 8B. COORDINATES
@@ -625,6 +635,7 @@ document.addEventListener(
     wheel_proxy,
     js_obj({"passive": False})
 )
+
 
 # ==========================================
 # 10. BLOCK TARGETING & ACTIONS
@@ -853,6 +864,7 @@ def update_physics(dt):
         player["vy"] = 0.0
         player["grounded"] = True
 
+
 # ==========================================
 # 11A. DAY/NIGHT CYCLE
 # ==========================================
@@ -860,6 +872,7 @@ def update_physics(dt):
 NIGHT_SKY = THREE.Color.new(0x070B19)
 SUNSET_SKY = THREE.Color.new(0xD96B43)
 DAY_SKY = THREE.Color.new(CONFIG["sky_color"])
+
 
 def update_day_night(dt):
     global day_time
@@ -902,6 +915,8 @@ def update_day_night(dt):
 
     scene.background = sky_color
     scene.fog.color = sky_color
+
+
 # ==========================================
 # 12. GAME LOOP
 # ==========================================
