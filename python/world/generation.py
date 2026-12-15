@@ -1,8 +1,5 @@
-
 import math
-
-
-SEED = 42
+from core.config import CONFIG
 
 
 def smooth(t):
@@ -14,7 +11,7 @@ def lerp(a, b, t):
     return a + (b - a) * t
 
 
-def random_value(x, z, seed=SEED):
+def random_value(x, z, seed):
     """Deterministic pseudo-random value between 0 and 1."""
     n = x * 374761393 + z * 668265263 + seed * 1442695041
     n = (n ^ (n >> 13)) * 1274126177
@@ -23,7 +20,7 @@ def random_value(x, z, seed=SEED):
     return (n & 0xFFFFFFFF) / 0xFFFFFFFF
 
 
-def value_noise(x, z, scale, seed=SEED):
+def value_noise(x, z, scale, seed):
     """Generate smooth 2D value noise."""
     x /= scale
     z /= scale
@@ -45,29 +42,28 @@ def value_noise(x, z, scale, seed=SEED):
     return lerp(top, bottom, tz)
 
 
-def terrain_height(x, z):
+def terrain_height(x, z, seed):
     """Calculate terrain height at a world position."""
-
-    broad = value_noise(x, z, 18)
-    detail = value_noise(x, z, 7, SEED + 1)
+    broad = value_noise(x, z, 18, seed)
+    detail = value_noise(x, z, 7, seed + 1)
 
     height = -1 + broad * 5 + detail * 1.5
 
     return round(height)
 
 
-def generate_world_blocks(radius):
+def generate_world_blocks(radius, seed=None):
     """Generate the initial world as a list of block positions."""
+    if seed is None:
+        seed = CONFIG.get("seed", 42)
 
     blocks = []
 
     for x in range(-radius, radius):
         for z in range(-radius, radius):
-
-            height = terrain_height(x, z)
+            height = terrain_height(x, z, seed)
 
             for y in range(-3, height + 1):
-
                 if y == height:
                     block_type = "grass"
                 elif y >= height - 2:
