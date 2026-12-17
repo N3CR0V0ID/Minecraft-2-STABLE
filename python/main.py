@@ -102,6 +102,10 @@ grass_side_tex = TEXTURES["grass_side"]
 dirt_tex = TEXTURES["dirt"]
 stone_tex = TEXTURES["stone"]
 cobblestone_tex = TEXTURES["cobblestone"]
+oak_log_top_tex = TEXTURES.get("oak_log_top", stone_tex)
+oak_log_tex = TEXTURES.get("oak_log", dirt_tex)
+oak_planks_tex = TEXTURES.get("oak_planks", dirt_tex)
+oak_leaves_tex = TEXTURES.get("oak_leaves", grass_top_tex)
 
 
 # ==========================================
@@ -137,6 +141,21 @@ MATERIALS = {
     "dirt": THREE.MeshLambertMaterial.new(js_obj({"map": dirt_tex, "vertexColors": True})),
     "stone": THREE.MeshLambertMaterial.new(js_obj({"map": stone_tex, "vertexColors": True})),
     "cobblestone": THREE.MeshLambertMaterial.new(js_obj({"map": cobblestone_tex, "vertexColors": True})),
+    "oak_log": to_js([
+        THREE.MeshLambertMaterial.new(js_obj({"map": oak_log_tex, "vertexColors": True})),
+        THREE.MeshLambertMaterial.new(js_obj({"map": oak_log_tex, "vertexColors": True})),
+        THREE.MeshLambertMaterial.new(js_obj({"map": oak_log_top_tex, "vertexColors": True})),
+        THREE.MeshLambertMaterial.new(js_obj({"map": oak_log_top_tex, "vertexColors": True})),
+        THREE.MeshLambertMaterial.new(js_obj({"map": oak_log_tex, "vertexColors": True})),
+        THREE.MeshLambertMaterial.new(js_obj({"map": oak_log_tex, "vertexColors": True})),
+    ]),
+    "oak_planks": THREE.MeshLambertMaterial.new(js_obj({"map": oak_planks_tex, "vertexColors": True})),
+    "oak_leaves": THREE.MeshLambertMaterial.new(js_obj({
+        "map": oak_leaves_tex,
+        "color": 0x48B518,
+        "alphaTest": 0.5,
+        "vertexColors": True,
+    })),
 }
 
 
@@ -437,7 +456,7 @@ def create_ui_element(tag, text, css_text):
 hud_el = create_ui_element(
     "div",
     "Click screen to play • WASD Move • Space Jump • "
-    "Hold Left-Click Break • Hold Right-Click Place • F Full Screen",
+    "Hold Left-Click Break • Hold Right-Click Place • E Inventory • F Full Screen",
     "position:fixed; top:14px; left:14px; color:white; "
     "background:rgba(0,0,0,0.55); padding:10px 14px; "
     "border-radius:8px; font-size:14px; z-index:10; "
@@ -466,30 +485,114 @@ crosshair_el.src = "textures/crosshair.png"
 
 
 # ==========================================
-# 8A. HOTBAR
+# 8A. INVENTORY, HOTBAR & 2x2 CRAFTING
 # ==========================================
 
-hotbar_blocks = [
-    "grass",
-    "dirt",
-    "stone",
-    "cobblestone",
-    None,
-    None,
-    None,
-    None,
-    None
-]
-
-hotbar_icons = {
+ITEM_ICONS = {
     "grass": "textures/grass_top.png",
     "dirt": "textures/dirt.png",
     "stone": "textures/stone.png",
-    "cobblestone": "textures/cobblestone.png"
+    "cobblestone": "textures/cobblestone.png",
+    "oak_log": "textures/oak_log.png",
+    "oak_planks": "textures/oak_planks.png",
+    "oak_leaves": "textures/oak_leaves.png",
 }
 
+MAX_STACK = 64
+
+# 36 slots: 0..8 = hotbar, 9..35 = main inventory
+inventory = [None] * 36
+inventory[0] = {"item": "grass", "count": 16}
+inventory[1] = {"item": "dirt", "count": 16}
+inventory[2] = {"item": "stone", "count": 16}
+inventory[3] = {"item": "cobblestone", "count": 16}
+inventory[4] = {"item": "oak_log", "count": 32}
+inventory[5] = {"item": "oak_planks", "count": 64}
+inventory[6] = {"item": "oak_leaves", "count": 64}
+
+craft_grid = [None, None, None, None]  # 2x2 crafting slots
+craft_output = None
+cursor_item = None
+inventory_open = False
 selected_slot = 0
 
+
+def give_item(item_name, amount=1):
+    """Adds items to existing stacks first, then empty slots."""
+    remaining = amount
+    for slot in inventory:
+        if slot and slot["item"] == item_name and slot["count"] < MAX_STACK:
+            space = MAX_STACK - slot["count"]
+            add = min(space, remaining)
+            slot["count"] += add
+            remaining -= add
+            if remaining == 0:
+                refresh_inventory_ui()
+                return True
+
+    for i in range(36):
+        if inventory[i] is None:
+            add = min(MAX_STACK, remaining)
+            inventory[i] = {"item": item_name, "count": add}
+            remaining -= add
+            if remaining == 0:
+                refresh_inventory_ui()
+                return True
+
+    refresh_inventory_ui()
+    return remaining == 0
+
+
+def consume_selected_item():
+    """Consumes 1 block from the active hotbar slot."""
+    slot = inventory[selected_slot]
+    if slot is None:
+        return
+    slot["count"] -= 1
+    if slot["count"] <= 0:
+        inventory[selected_slot] = None
+    refresh_inventory_ui()
+
+
+def update_crafting_recipe():
+    """Checks 2x2 crafting grid recipes."""
+    global craft_output
+    filled = [s for s in craft_grid if s is not None]
+
+    # 1 Oak Log anywhere in the 2x2 grid -> 4 Oak Planks
+    if len(filled) == 1 and filled[0]["item"] == "oak_log" and filled[0]["count"] >= 1:
+        craft_output = {"item": "oak_planks", "count": 4}
+    else:
+        craft_output = None
+
+
+def craft_one():
+    """Consumes 1 item from each occupied crafting slot and puts result on cursor."""
+    global cursor_item
+    if craft_output is None:
+        return
+
+    if cursor_item is None:
+        cursor_item = {"item": craft_output["item"], "count": craft_output["count"]}
+    elif (
+        cursor_item["item"] == craft_output["item"]
+        and cursor_item["count"] + craft_output["count"] <= MAX_STACK
+    ):
+        cursor_item["count"] += craft_output["count"]
+    else:
+        return
+
+    for i in range(4):
+        if craft_grid[i] is not None:
+            craft_grid[i]["count"] -= 1
+            if craft_grid[i]["count"] <= 0:
+                craft_grid[i] = None
+
+    update_crafting_recipe()
+    refresh_inventory_ui()
+
+
+# --- Bottom HUD Hotbar ---
 hotbar_el = create_ui_element(
     "div",
     "",
@@ -498,33 +601,20 @@ hotbar_el = create_ui_element(
     "width:546px; height:66px; "
     "background:url('textures/hotbar.png') "
     "center/100% 100% no-repeat; "
-    "z-index:20; pointer-events:none;"
+    "z-index:20; pointer-events:none; image-rendering:pixelated;"
 )
 
 hotbar_slots = []
-
-for i, block in enumerate(hotbar_blocks):
+for i in range(9):
     slot = document.createElement("div")
-
     slot.style.cssText = (
         f"position:absolute; left:{i * 60 + 3}px; "
         "top:3px; width:60px; height:60px; "
         "display:flex; align-items:center; "
         "justify-content:center;"
     )
-
-    if block is not None:
-        icon = document.createElement("img")
-        icon.src = hotbar_icons[block]
-        icon.style.cssText = (
-            "width:48px; height:48px; "
-            "image-rendering:pixelated;"
-        )
-        slot.appendChild(icon)
-
     hotbar_el.appendChild(slot)
     hotbar_slots.append(slot)
-
 
 selection_el = document.createElement("img")
 selection_el.src = "textures/hotbar_selection.png"
@@ -536,19 +626,214 @@ selection_el.style.cssText = (
 hotbar_el.appendChild(selection_el)
 
 
+# --- Inventory Overlay Using textures/inventory.png (3x Minecraft GUI Scale) ---
+SCALE = 3  # 176x166 base GUI -> 528x498 px
+
+inv_overlay = create_ui_element(
+    "div",
+    "",
+    "display:none; position:fixed; inset:0; "
+    "background:rgba(0,0,0,0.65); z-index:40; "
+    "align-items:center; justify-content:center;"
+)
+
+# Uses top-left 176x166 region of standard 256x256 Minecraft inventory.png
+inv_panel = document.createElement("div")
+inv_panel.style.cssText = (
+    f"position:relative; width:{176 * SCALE}px; height:{166 * SCALE}px; "
+    "background-image:url('textures/inventory.png'); "
+    f"background-size:{256 * SCALE}px {256 * SCALE}px; "
+    "background-position:0 0; background-repeat:no-repeat; "
+    "image-rendering:pixelated; user-select:none;"
+)
+inv_overlay.appendChild(inv_panel)
+
+# Floating cursor item icon
+cursor_el = create_ui_element(
+    "div",
+    "",
+    "display:none; position:fixed; width:48px; height:48px; "
+    "pointer-events:none; z-index:60; transform:translate(-50%,-50%);"
+)
+
+
+def make_positioned_slot(base_x, base_y):
+    box = document.createElement("div")
+    box.style.cssText = (
+        f"position:absolute; left:{base_x * SCALE}px; top:{base_y * SCALE}px; "
+        f"width:{16 * SCALE}px; height:{16 * SCALE}px; "
+        "display:flex; align-items:center; justify-content:center; "
+        "cursor:pointer;"
+    )
+    return box
+
+
+def render_stack_into(container, stack, size=44):
+    container.innerHTML = ""
+    if stack is None:
+        return
+    img = document.createElement("img")
+    img.src = ITEM_ICONS[stack["item"]]
+    img.style.cssText = f"width:{size}px; height:{size}px; image-rendering:pixelated; pointer-events:none;"
+    container.appendChild(img)
+
+    if stack["count"] > 1:
+        badge = document.createElement("span")
+        badge.textContent = str(stack["count"])
+        badge.style.cssText = (
+            "position:absolute; bottom:-2px; right:1px; "
+            "color:white; font-family:monospace; font-weight:bold; "
+            "font-size:14px; text-shadow:2px 2px 0 #3F3F3F; pointer-events:none;"
+        )
+        container.appendChild(badge)
+
+
+def handle_slot_click(container_list, idx, button, is_crafting=False):
+    global cursor_item
+    slot = container_list[idx]
+
+    if button == 0:
+        if cursor_item is None and slot is not None:
+            cursor_item = slot
+            container_list[idx] = None
+        elif cursor_item is not None and slot is None:
+            container_list[idx] = cursor_item
+            cursor_item = None
+        elif cursor_item is not None and slot is not None:
+            if cursor_item["item"] == slot["item"]:
+                space = MAX_STACK - slot["count"]
+                move = min(space, cursor_item["count"])
+                slot["count"] += move
+                cursor_item["count"] -= move
+                if cursor_item["count"] <= 0:
+                    cursor_item = None
+            else:
+                container_list[idx], cursor_item = cursor_item, slot
+
+    elif button == 2:
+        if cursor_item is None and slot is not None:
+            half = math.ceil(slot["count"] / 2)
+            cursor_item = {"item": slot["item"], "count": half}
+            slot["count"] -= half
+            if slot["count"] <= 0:
+                container_list[idx] = None
+        elif cursor_item is not None:
+            if slot is None:
+                container_list[idx] = {"item": cursor_item["item"], "count": 1}
+                cursor_item["count"] -= 1
+                if cursor_item["count"] <= 0:
+                    cursor_item = None
+            elif slot["item"] == cursor_item["item"] and slot["count"] < MAX_STACK:
+                slot["count"] += 1
+                cursor_item["count"] -= 1
+                if cursor_item["count"] <= 0:
+                    cursor_item = None
+
+    if is_crafting:
+        update_crafting_recipe()
+    refresh_inventory_ui()
+
+
+# 2x2 Crafting Grid Slots (Minecraft base coords: (98,18), (116,18), (98,36), (116,36))
+craft_coords = [(98, 18), (116, 18), (98, 36), (116, 36)]
+craft_slot_els = []
+for i, (bx, by) in enumerate(craft_coords):
+    box = make_positioned_slot(bx, by)
+    def bind_craft(idx):
+        return create_proxy(lambda e: (e.preventDefault(), handle_slot_click(craft_grid, idx, e.button, True)))
+    box.addEventListener("mousedown", bind_craft(i))
+    inv_panel.appendChild(box)
+    craft_slot_els.append(box)
+
+# Crafting Output Slot (Minecraft base coord: (154, 28))
+output_slot_el = make_positioned_slot(154, 28)
+output_slot_el.addEventListener(
+    "mousedown",
+    create_proxy(lambda e: (e.preventDefault(), craft_one()))
+)
+inv_panel.appendChild(output_slot_el)
+
+# 36 Inventory Slots (0..8 Hotbar at y=142, 9..35 Main Storage at y=84, 102, 120)
+inv_slot_els = [None] * 36
+for i in range(36):
+    if i < 9:
+        bx = 8 + i * 18
+        by = 142
+    else:
+        row = (i - 9) // 9
+        col = (i - 9) % 9
+        bx = 8 + col * 18
+        by = 84 + row * 18
+
+    box = make_positioned_slot(bx, by)
+    def bind_inv(idx):
+        return create_proxy(lambda e: (e.preventDefault(), handle_slot_click(inventory, idx, e.button, False)))
+    box.addEventListener("mousedown", bind_inv(i))
+    inv_panel.appendChild(box)
+    inv_slot_els[i] = box
+
+
+def refresh_inventory_ui():
+    active = inventory[selected_slot]
+    player["selected_block"] = active["item"] if active else None
+
+    for i in range(9):
+        render_stack_into(hotbar_slots[i], inventory[i], size=46)
+        render_stack_into(inv_slot_els[i], inventory[i], size=42)
+
+    for i in range(9, 36):
+        render_stack_into(inv_slot_els[i], inventory[i], size=42)
+
+    for i in range(4):
+        render_stack_into(craft_slot_els[i], craft_grid[i], size=42)
+
+    render_stack_into(output_slot_el, craft_output, size=42)
+
+    if cursor_item is not None and inventory_open:
+        cursor_el.style.display = "block"
+        render_stack_into(cursor_el, cursor_item, size=44)
+    else:
+        cursor_el.style.display = "none"
+
+
+def toggle_inventory():
+    global inventory_open, cursor_item
+    inventory_open = not inventory_open
+
+    if inventory_open:
+        keys.clear()
+        held_buttons.clear()
+        inv_overlay.style.display = "flex"
+        if document.pointerLockElement == renderer.domElement:
+            document.exitPointerLock()
+    else:
+        if cursor_item is not None:
+            give_item(cursor_item["item"], cursor_item["count"])
+            cursor_item = None
+        for i in range(4):
+            if craft_grid[i] is not None:
+                give_item(craft_grid[i]["item"], craft_grid[i]["count"])
+                craft_grid[i] = None
+        update_crafting_recipe()
+        inv_overlay.style.display = "none"
+        renderer.domElement.requestPointerLock()
+
+    refresh_inventory_ui()
+
+
 def select_hotbar_slot(index):
     global selected_slot
-
     selected_slot = index
-    player["selected_block"] = hotbar_blocks[index]
-
     selection_el.style.left = f"{index * 60 - 1}px"
+    refresh_inventory_ui()
 
 
 select_hotbar_slot(0)
 
 
 def on_wheel(e):
+    if inventory_open:
+        return
     e.preventDefault()
 
     if e.deltaY > 0:
@@ -579,7 +864,11 @@ coords_el = create_ui_element(
 def toggle_fullscreen(event=None):
     if not document.fullscreenElement:
         document.documentElement.requestFullscreen()
+        if hasattr(window.navigator, "keyboard"):
+            window.navigator.keyboard.lock(to_js(["Escape"]))
     else:
+        if hasattr(window.navigator, "keyboard"):
+            window.navigator.keyboard.unlock()
         document.exitFullscreen()
 
 
@@ -591,6 +880,18 @@ def on_fullscreen_change(event):
 
 
 def on_keydown(e):
+    if e.code == "Escape" and inventory_open:
+        e.preventDefault()
+        toggle_inventory()
+        return
+
+    if e.code == "KeyE" and not e.repeat:
+        toggle_inventory()
+        return
+
+    if inventory_open:
+        return
+
     keys.add(e.code)
 
     # Hotbar selection.
@@ -613,6 +914,11 @@ def on_keyup(e):
 
 
 def on_mousemove(e):
+    if inventory_open:
+        cursor_el.style.left = f"{e.clientX}px"
+        cursor_el.style.top = f"{e.clientY}px"
+        return
+
     if document.pointerLockElement == renderer.domElement:
         player["yaw"] -= e.movementX * 0.0022
 
@@ -679,7 +985,10 @@ def perform_block_action(button):
     hit, bx, by, bz = target
 
     if button == 0:
+        broken_type = world_blocks.get((bx, by, bz))
         remove_block(bx, by, bz)
+        if broken_type is not None:
+            give_item(broken_type, 1)
 
     elif button == 2:
         if player["selected_block"] is None:
@@ -704,10 +1013,14 @@ def perform_block_action(button):
                 nz,
                 player["selected_block"]
             )
+            consume_selected_item()
 
 
 def on_mousedown(e):
     global block_action_timer
+
+    if inventory_open:
+        return
 
     if document.pointerLockElement != renderer.domElement:
         renderer.domElement.requestPointerLock()
@@ -841,20 +1154,25 @@ def update_physics(dt):
 
     else:
         if player["vy"] < 0:
+            # Falling into the floor: snap feet to top of the block below.
             feet_y = player["y"] - EYE_HEIGHT
-
-            ground_block_y = math.floor(
-                feet_y + dy + 0.5
-            )
-
-            player["y"] = (
-                ground_block_y + 0.5 + EYE_HEIGHT
-            )
-
+            ground_block_y = math.floor(feet_y + dy + 0.5)
+            player["y"] = ground_block_y + 0.5 + EYE_HEIGHT
             player["grounded"] = True
+        else:
+            # Moving up into a ceiling: stop upward momentum only.
+            player["vy"] = 0.0
 
         player["vy"] = 0.0
 
+    # Always allow jumping if feet are resting on a block (within 0.05 tolerance).
+    if collides_with_world(
+        player["x"],
+        player["y"] - 0.05,
+        player["z"]
+    ):
+        player["grounded"] = True
+        
     # Respawn.
     if player["y"] < -15:
         player["x"], player["y"], player["z"] = find_safe_spawn(
