@@ -1,4 +1,3 @@
-
 from pyscript import window
 
 THREE = window.THREE
@@ -20,4 +19,8 @@ def load_textures():
         "dirt": load_pixel_texture("textures/dirt.png"),
         "stone": load_pixel_texture("textures/stone.png"),
         "cobblestone": load_pixel_texture("textures/cobblestone.png"),
+        "oak_log_top": load_pixel_texture("textures/oak_log_top.png"),
+        "oak_log": load_pixel_texture("textures/oak_log.png"),
+        "oak_planks": load_pixel_texture("textures/oak_planks.png"),
+        "oak_leaves": load_pixel_texture("textures/oak_leaves.png"),
     }
