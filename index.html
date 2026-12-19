@@ -1,27 +1,93 @@
 <!DOCTYPE html>
-    <html lang="en">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Minecraft 2</title>
-            <link rel="stylesheet" href="style.css">
-            <link rel="stylesheet" href="https://pyscript.net/releases/2024.11.1/core.css">
-            <script type="module" src="https://pyscript.net/releases/2024.11.1/core.js"></script>
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-        </head>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minecraft 2</title>
+
+    <!-- Three.js r128 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <!-- PyScript 2024.11.1 -->
+    <link rel="stylesheet" href="https://pyscript.net/releases/2024.11.1/core.css">
+    <script type="module" src="https://pyscript.net/releases/2024.11.1/core.js"></script>
+
+    <script>
+        const CACHE_BUST = Date.now();
+
+        const css = document.createElement("link");
+        css.rel = "stylesheet";
+        css.href = `style.css?v=${CACHE_BUST}`;
+        document.head.appendChild(css);
+    </script>
+</head>
 <body>
 
-    <div id="loading">Loading Minecraft 2 V 1.010772-STABLE...</div>
+    <div id="loading">Loading Minecraft 2 V 1.010772 STABLE...</div>
 
-    <py-config>
-    [files]
-    "./python/core/config.py" = "./core/config.py"
-    "./python/world/textures.py" = "./world/textures.py"
-    "./python/world/generation.py" = "./world/generation.py"
-    "./python/world/chunks.py" = "./world/chunks.py"
-    </py-config>
+    <div
+        id="error-box"
+        style="display:none; position:fixed; inset:20px; background:rgba(20,0,0,0.92); color:#ff6b6b; font-family:monospace; font-size:14px; padding:16px; border:2px solid #ff4444; border-radius:8px; z-index:9999; white-space:pre-wrap; overflow:auto;"
+    ></div>
 
-    <script type="py" src="python/main.py"></script>
+    <script>
+        function showError(msg) {
+            const box = document.getElementById("error-box");
+            box.style.display = "block";
+            box.textContent += String(msg) + "\n\n";
+        }
+
+        // Preserve normal console output while displaying errors in-game.
+        const origError = console.error;
+
+        console.error = function(...args) {
+            origError.apply(console, args);
+
+            showError(
+                args.map(a => (a && a.stack) ? a.stack : String(a)).join(" ")
+            );
+        };
+
+        window.addEventListener("error", (e) => {
+            showError(e.message || e.error || "Unknown browser error");
+        });
+
+        window.addEventListener("unhandledrejection", (e) => {
+            showError(e.reason || "Unhandled promise rejection");
+        });
+
+        // Check that Three.js loaded before starting Python.
+        if (!window.THREE) {
+            showError(
+                "Three.js r128 did not load. Check the network connection or CDN request."
+            );
+
+            throw new Error(
+                "window.THREE is unavailable; Python game startup cancelled."
+            );
+        }
+
+        // Configure Python files.
+        const pyConfig = document.createElement("py-config");
+
+        pyConfig.textContent = `
+[files]
+"./python/core/config.py?v=${CACHE_BUST}" = "./core/config.py"
+"./python/world/textures.py?v=${CACHE_BUST}" = "./world/textures.py"
+"./python/world/generation.py?v=${CACHE_BUST}" = "./world/generation.py"
+"./python/world/chunks.py?v=${CACHE_BUST}" = "./world/chunks.py"
+        `;
+
+        document.body.appendChild(pyConfig);
+
+        // Load Minecraft 2.
+        const pyScript = document.createElement("script");
+
+        pyScript.type = "py";
+        pyScript.src = `python/main.py?v=${CACHE_BUST}`;
+
+        document.body.appendChild(pyScript);
+    </script>
 
 </body>
 </html>
