@@ -1,3 +1,4 @@
+
 from pyscript import window, document
 from pyodide.ffi import create_proxy, to_js
 import math
@@ -23,6 +24,12 @@ def js_obj(py_dict):
 
 Block_Action_delay = 0.04
 
+# Crouching settings.
+CROUCH_EYE_HEIGHT = 1.27
+CROUCH_PLAYER_HEIGHT = 1.5
+CROUCH_SPEED_MULTIPLIER = 0.3
+CROUCH_MIN_SUPPORT_FRACTION = 0.10
+
 
 # ==========================================
 # 1. GAME STATE
@@ -32,6 +39,7 @@ player = {
     "x": 0.0, "y": 4.0, "z": 0.0,
     "vy": 0.0, "yaw": 0.0, "pitch": 0.0,
     "grounded": False,
+    "crouching": False,
     "selected_block": "grass",
 }
 
@@ -43,7 +51,7 @@ world_blocks = {}
 chunk_meshes = []
 mesh_blocks = {}
 
-# Highest block in each X/Z column.
+blocks_by_chunk = {}
 column_tops = {}
 
 
@@ -87,7 +95,6 @@ sun = THREE.DirectionalLight.new(
 sun.position.set(20, 40, 15)
 scene.add(sun)
 
-# Day/night cycle state.
 day_time = CONFIG["start_time"] % 1.0
 
 
@@ -109,21 +116,23 @@ oak_leaves_tex = TEXTURES.get("oak_leaves", grass_top_tex)
 
 
 # ==========================================
-# 4. BLOCK GEOMETRY (Minecraft Face Shading) & MATERIALS
+# 4. BLOCK GEOMETRY & MATERIALS
 # ==========================================
 
 def create_shaded_box():
     """Creates a 1x1x1 box with Minecraft's directional face brightness."""
     geo = THREE.BoxGeometry.new(1, 1, 1)
-    # Three.js BoxGeometry face order: [+X (East), -X (West), +Y (Top), -Y (Bottom), +Z (South), -Z (North)]
+
     face_shades = [0.6, 0.6, 1.0, 0.5, 0.8, 0.8]
     colors = []
+
     for shade in face_shades:
-        # 4 vertices per face in BoxGeometry
         for _ in range(4):
             colors.extend([shade, shade, shade])
+
     color_array = window.Float32Array.new(to_js(colors))
     geo.setAttribute("color", THREE.BufferAttribute.new(color_array, 3))
+
     return geo
 
 
@@ -211,19 +220,7 @@ def rebuild_chunk(cx, cz):
 
     chunk_meshes = remaining_meshes
 
-    chunk_blocks = {}
-
-    for position, block_type in world_blocks.items():
-        x, y, z = position
-
-        block_cx, block_cz = chunk_coords(
-            x,
-            z,
-            CONFIG["chunk_size"]
-        )
-
-        if block_cx == cx and block_cz == cz:
-            chunk_blocks[position] = block_type
+    chunk_blocks = dict(blocks_by_chunk.get((cx, cz), {}))
 
     if chunk_blocks:
         new_meshes, new_mesh_blocks = build_chunks(
@@ -249,19 +246,18 @@ def add_block(x, y, z, b_type):
 
     world_blocks[position] = b_type
 
-    # Update the column height.
-    column_key = (position[0], position[2])
-
-    current_top = column_tops.get(column_key)
-
-    if current_top is None or position[1] > current_top:
-        column_tops[column_key] = position[1]
-
     cx, cz = chunk_coords(
         position[0],
         position[2],
         CONFIG["chunk_size"]
     )
+    blocks_by_chunk.setdefault((cx, cz), {})[position] = b_type
+
+    column_key = (position[0], position[2])
+    current_top = column_tops.get(column_key)
+
+    if current_top is None or position[1] > current_top:
+        column_tops[column_key] = position[1]
 
     rebuild_chunk(cx, cz)
 
@@ -274,13 +270,25 @@ def remove_block(x, y, z):
 
     del world_blocks[position]
 
-    # Update the column height if the top block was removed.
+    cx, cz = chunk_coords(
+        position[0],
+        position[2],
+        CONFIG["chunk_size"]
+    )
+
+    chunk_blocks = blocks_by_chunk.get((cx, cz))
+
+    if chunk_blocks is not None:
+        chunk_blocks.pop(position, None)
+
+        if not chunk_blocks:
+            blocks_by_chunk.pop((cx, cz), None)
+
     column_key = (position[0], position[2])
 
     if column_tops.get(column_key) == position[1]:
         new_top = None
 
-        # Search downwards for the next remaining block.
         for check_y in range(position[1] - 1, -129, -1):
             if (position[0], check_y, position[2]) in world_blocks:
                 new_top = check_y
@@ -291,12 +299,6 @@ def remove_block(x, y, z):
         else:
             column_tops[column_key] = new_top
 
-    cx, cz = chunk_coords(
-        position[0],
-        position[2],
-        CONFIG["chunk_size"]
-    )
-
     rebuild_chunk(cx, cz)
 
 
@@ -306,10 +308,16 @@ block_radius = (
     * CONFIG["chunk_size"]
 )
 
-for x, y, z, block_type in generate_world_blocks(
-    block_radius
-):
-    world_blocks[(x, y, z)] = block_type
+for x, y, z, block_type in generate_world_blocks(block_radius):
+    position = (x, y, z)
+    world_blocks[position] = block_type
+
+    cx, cz = chunk_coords(
+        x,
+        z,
+        CONFIG["chunk_size"]
+    )
+    blocks_by_chunk.setdefault((cx, cz), {})[position] = block_type
 
 
 # Build the height map once after terrain generation.
@@ -320,7 +328,6 @@ for (x, y, z) in world_blocks:
         column_tops[key] = y
 
 
-# Build initial chunks.
 rebuild_chunks()
 
 
@@ -344,14 +351,23 @@ scene.add(outline)
 # 6. COLLISION HELPERS
 # ==========================================
 
-def get_player_aabb(px, py, pz):
-    feet_y = py - EYE_HEIGHT
+def get_current_eye_height():
+    return CROUCH_EYE_HEIGHT if player["crouching"] else EYE_HEIGHT
+
+
+def get_player_aabb(px, py, pz, crouching=None):
+    if crouching is None:
+        crouching = player["crouching"]
+
+    eye_height = CROUCH_EYE_HEIGHT if crouching else EYE_HEIGHT
+    body_height = CROUCH_PLAYER_HEIGHT if crouching else PLAYER_HEIGHT
+    feet_y = py - eye_height
 
     return (
         px - PLAYER_HALF_W,
         px + PLAYER_HALF_W,
         feet_y,
-        feet_y + PLAYER_HEIGHT,
+        feet_y + body_height,
         pz - PLAYER_HALF_W,
         pz + PLAYER_HALF_W,
     )
@@ -360,15 +376,21 @@ def get_player_aabb(px, py, pz):
 def box_intersects_block(aabb, bx, by, bz):
     min_x, max_x, min_y, max_y, min_z, max_z = aabb
 
+    # Ignore microscopic overlaps caused by floating-point rounding.
+    epsilon = 0.000001
+
     return (
-        max_x > bx - 0.5 and min_x < bx + 0.5
-        and max_y > by - 0.5 and min_y < by + 0.5
-        and max_z > bz - 0.5 and min_z < bz + 0.5
+        max_x > bx - 0.5 + epsilon
+        and min_x < bx + 0.5 - epsilon
+        and max_y > by - 0.5 + epsilon
+        and min_y < by + 0.5 - epsilon
+        and max_z > bz - 0.5 + epsilon
+        and min_z < bz + 0.5 - epsilon
     )
 
 
-def collides_with_world(px, py, pz):
-    aabb = get_player_aabb(px, py, pz)
+def collides_with_world(px, py, pz, crouching=None):
+    aabb = get_player_aabb(px, py, pz, crouching)
 
     min_x, max_x, min_y, max_y, min_z, max_z = aabb
 
@@ -393,6 +415,134 @@ def collides_with_world(px, py, pz):
     return False
 
 
+def set_crouching(should_crouch):
+    """Changes stance while keeping the player's feet at the same height."""
+
+    if should_crouch:
+        if player["crouching"]:
+            return
+
+        feet_y = player["y"] - EYE_HEIGHT
+        player["crouching"] = True
+        player["y"] = feet_y + CROUCH_EYE_HEIGHT
+        return
+
+    if not player["crouching"]:
+        return
+
+    feet_y = player["y"] - CROUCH_EYE_HEIGHT
+    standing_y = feet_y + EYE_HEIGHT
+
+    # Do not stand up if a ceiling or another block occupies the standing space.
+    if not collides_with_world(
+        player["x"],
+        standing_y,
+        player["z"],
+        crouching=False
+    ):
+        player["crouching"] = False
+        player["y"] = standing_y
+
+
+def get_floor_support_y(px, py, pz, crouching=None, tolerance=0.10):
+    """Finds a block directly supporting a positive area of the player's footprint."""
+
+    if crouching is None:
+        crouching = player["crouching"]
+
+    eye_height = CROUCH_EYE_HEIGHT if crouching else EYE_HEIGHT
+    feet_y = py - eye_height
+
+    # Find the nearest block whose top could support the player's feet.
+    block_y = int(round(feet_y - 0.5))
+    block_top = block_y + 0.5
+
+    if abs(feet_y - block_top) > tolerance:
+        return None
+
+    aabb = get_player_aabb(px, py, pz, crouching)
+    min_x, max_x, _, _, min_z, max_z = aabb
+
+    epsilon = 0.000001
+
+    min_block_x = math.floor(min_x + 0.5)
+    max_block_x = math.floor(max_x + 0.5)
+    min_block_z = math.floor(min_z + 0.5)
+    max_block_z = math.floor(max_z + 0.5)
+
+    for bx in range(min_block_x, max_block_x + 1):
+        overlap_x = min(max_x, bx + 0.5) - max(min_x, bx - 0.5)
+
+        if overlap_x <= epsilon:
+            continue
+
+        for bz in range(min_block_z, max_block_z + 1):
+            overlap_z = min(max_z, bz + 0.5) - max(min_z, bz - 0.5)
+
+            if overlap_z <= epsilon:
+                continue
+
+            if (bx, block_y, bz) in world_blocks:
+                return block_y
+
+    return None
+
+
+def get_ground_support_fraction(px, py, pz):
+    """Return the fraction of the player's footprint supported at floor level."""
+
+    support_y = get_floor_support_y(px, py, pz)
+
+    if support_y is None:
+        return 0.0
+
+    aabb = get_player_aabb(px, py, pz)
+    min_x, max_x, _, _, min_z, max_z = aabb
+
+    footprint_area = (max_x - min_x) * (max_z - min_z)
+
+    if footprint_area <= 0:
+        return 0.0
+
+    epsilon = 0.0001
+
+    min_block_x = math.floor(min_x + 0.5 - epsilon)
+    max_block_x = math.floor(max_x + 0.5 + epsilon)
+    min_block_z = math.floor(min_z + 0.5 - epsilon)
+    max_block_z = math.floor(max_z + 0.5 + epsilon)
+
+    supported_area = 0.0
+
+    for bx in range(min_block_x, max_block_x + 1):
+        overlap_x = min(max_x, bx + 0.5) - max(min_x, bx - 0.5)
+
+        if overlap_x <= 0:
+            continue
+
+        for bz in range(min_block_z, max_block_z + 1):
+            if (bx, support_y, bz) not in world_blocks:
+                continue
+
+            overlap_z = min(max_z, bz + 0.5) - max(min_z, bz - 0.5)
+
+            if overlap_z > 0:
+                supported_area += overlap_x * overlap_z
+
+    return max(
+        0.0,
+        min(1.0, supported_area / footprint_area)
+    )
+
+
+def has_ground_support(px, py, pz):
+    """Return True when at least the configured footprint fraction is supported."""
+
+    return (
+        get_ground_support_fraction(px, py, pz)
+        >= CROUCH_MIN_SUPPORT_FRACTION
+    )
+
+
 # ==========================================
 # 7. FAST SAFE SPAWN SEARCH
 # ==========================================
@@ -407,11 +557,9 @@ def find_safe_spawn(target_x, target_y, target_z):
         dx = random.randint(-10, 10)
         dz = random.randint(-10, 10)
 
-        # Reject positions outside the radius.
         if dx * dx + dz * dz > 100:
             continue
 
-        # Never check the same column twice.
         if (dx, dz) in checked:
             continue
 
@@ -429,7 +577,6 @@ def find_safe_spawn(target_x, target_y, target_z):
                 z
             )
 
-    # No columns contained blocks: use exact world spawn.
     return target_x, target_y, target_z
 
 
@@ -455,7 +602,7 @@ def create_ui_element(tag, text, css_text):
 
 hud_el = create_ui_element(
     "div",
-    "Click screen to play • WASD Move • Space Jump • "
+    "Click screen to play • WASD Move • Space Jump • Shift Crouch • "
     "Hold Left-Click Break • Hold Right-Click Place • E Inventory • F Full Screen",
     "position:fixed; top:14px; left:14px; color:white; "
     "background:rgba(0,0,0,0.55); padding:10px 14px; "
@@ -500,8 +647,8 @@ ITEM_ICONS = {
 
 MAX_STACK = 64
 
-# 36 slots: 0..8 = hotbar, 9..35 = main inventory
 inventory = [None] * 36
+
 inventory[0] = {"item": "grass", "count": 16}
 inventory[1] = {"item": "dirt", "count": 16}
 inventory[2] = {"item": "stone", "count": 16}
@@ -510,7 +657,7 @@ inventory[4] = {"item": "oak_log", "count": 32}
 inventory[5] = {"item": "oak_planks", "count": 64}
 inventory[6] = {"item": "oak_leaves", "count": 64}
 
-craft_grid = [None, None, None, None]  # 2x2 crafting slots
+craft_grid = [None, None, None, None]
 craft_output = None
 cursor_item = None
 inventory_open = False
@@ -519,13 +666,16 @@ selected_slot = 0
 
 def give_item(item_name, amount=1):
     """Adds items to existing stacks first, then empty slots."""
+
     remaining = amount
+
     for slot in inventory:
         if slot and slot["item"] == item_name and slot["count"] < MAX_STACK:
             space = MAX_STACK - slot["count"]
             add = min(space, remaining)
             slot["count"] += add
             remaining -= add
+
             if remaining == 0:
                 refresh_inventory_ui()
                 return True
@@ -535,6 +685,7 @@ def give_item(item_name, amount=1):
             add = min(MAX_STACK, remaining)
             inventory[i] = {"item": item_name, "count": add}
             remaining -= add
+
             if remaining == 0:
                 refresh_inventory_ui()
                 return True
@@ -545,22 +696,32 @@ def give_item(item_name, amount=1):
 
 def consume_selected_item():
     """Consumes 1 block from the active hotbar slot."""
+
     slot = inventory[selected_slot]
+
     if slot is None:
         return
+
     slot["count"] -= 1
+
     if slot["count"] <= 0:
         inventory[selected_slot] = None
+
     refresh_inventory_ui()
 
 
 def update_crafting_recipe():
     """Checks 2x2 crafting grid recipes."""
+
     global craft_output
+
     filled = [s for s in craft_grid if s is not None]
 
-    # 1 Oak Log anywhere in the 2x2 grid -> 4 Oak Planks
-    if len(filled) == 1 and filled[0]["item"] == "oak_log" and filled[0]["count"] >= 1:
+    if (
+        len(filled) == 1
+        and filled[0]["item"] == "oak_log"
+        and filled[0]["count"] >= 1
+    ):
         craft_output = {"item": "oak_planks", "count": 4}
     else:
         craft_output = None
@@ -568,23 +729,31 @@ def update_crafting_recipe():
 
 def craft_one():
     """Consumes 1 item from each occupied crafting slot and puts result on cursor."""
+
     global cursor_item
+
     if craft_output is None:
         return
 
     if cursor_item is None:
-        cursor_item = {"item": craft_output["item"], "count": craft_output["count"]}
+        cursor_item = {
+            "item": craft_output["item"],
+            "count": craft_output["count"]
+        }
+
     elif (
         cursor_item["item"] == craft_output["item"]
         and cursor_item["count"] + craft_output["count"] <= MAX_STACK
     ):
         cursor_item["count"] += craft_output["count"]
+
     else:
         return
 
     for i in range(4):
         if craft_grid[i] is not None:
             craft_grid[i]["count"] -= 1
+
             if craft_grid[i]["count"] <= 0:
                 craft_grid[i] = None
 
@@ -605,29 +774,35 @@ hotbar_el = create_ui_element(
 )
 
 hotbar_slots = []
+
 for i in range(9):
     slot = document.createElement("div")
+
     slot.style.cssText = (
         f"position:absolute; left:{i * 60 + 3}px; "
         "top:3px; width:60px; height:60px; "
         "display:flex; align-items:center; "
         "justify-content:center;"
     )
+
     hotbar_el.appendChild(slot)
     hotbar_slots.append(slot)
 
+
 selection_el = document.createElement("img")
 selection_el.src = "textures/hotbar_selection.png"
+
 selection_el.style.cssText = (
     "position:absolute; width:72px; height:69px; "
     "top:-1px; left:-1px; "
     "image-rendering:pixelated; pointer-events:none;"
 )
+
 hotbar_el.appendChild(selection_el)
 
 
-# --- Inventory Overlay Using textures/inventory.png (3x Minecraft GUI Scale) ---
-SCALE = 3  # 176x166 base GUI -> 528x498 px
+# --- Inventory Overlay ---
+SCALE = 3
 
 inv_overlay = create_ui_element(
     "div",
@@ -637,8 +812,8 @@ inv_overlay = create_ui_element(
     "align-items:center; justify-content:center;"
 )
 
-# Uses top-left 176x166 region of standard 256x256 Minecraft inventory.png
 inv_panel = document.createElement("div")
+
 inv_panel.style.cssText = (
     f"position:relative; width:{176 * SCALE}px; height:{166 * SCALE}px; "
     "background-image:url('textures/inventory.png'); "
@@ -646,9 +821,10 @@ inv_panel.style.cssText = (
     "background-position:0 0; background-repeat:no-repeat; "
     "image-rendering:pixelated; user-select:none;"
 )
+
 inv_overlay.appendChild(inv_panel)
 
-# Floating cursor item icon
+
 cursor_el = create_ui_element(
     "div",
     "",
@@ -659,102 +835,156 @@ cursor_el = create_ui_element(
 
 def make_positioned_slot(base_x, base_y):
     box = document.createElement("div")
+
     box.style.cssText = (
         f"position:absolute; left:{base_x * SCALE}px; top:{base_y * SCALE}px; "
         f"width:{16 * SCALE}px; height:{16 * SCALE}px; "
         "display:flex; align-items:center; justify-content:center; "
         "cursor:pointer;"
     )
+
     return box
 
 
 def render_stack_into(container, stack, size=44):
     container.innerHTML = ""
+
     if stack is None:
         return
+
     img = document.createElement("img")
     img.src = ITEM_ICONS[stack["item"]]
-    img.style.cssText = f"width:{size}px; height:{size}px; image-rendering:pixelated; pointer-events:none;"
+    img.style.cssText = (
+        f"width:{size}px; height:{size}px; "
+        "image-rendering:pixelated; pointer-events:none;"
+    )
+
     container.appendChild(img)
 
     if stack["count"] > 1:
         badge = document.createElement("span")
         badge.textContent = str(stack["count"])
+
         badge.style.cssText = (
             "position:absolute; bottom:-2px; right:1px; "
             "color:white; font-family:monospace; font-weight:bold; "
-            "font-size:14px; text-shadow:2px 2px 0 #3F3F3F; pointer-events:none;"
+            "font-size:14px; text-shadow:2px 2px 0 #3F3F3F; "
+            "pointer-events:none;"
         )
+
         container.appendChild(badge)
 
 
 def handle_slot_click(container_list, idx, button, is_crafting=False):
     global cursor_item
+
     slot = container_list[idx]
 
     if button == 0:
         if cursor_item is None and slot is not None:
             cursor_item = slot
             container_list[idx] = None
+
         elif cursor_item is not None and slot is None:
             container_list[idx] = cursor_item
             cursor_item = None
+
         elif cursor_item is not None and slot is not None:
             if cursor_item["item"] == slot["item"]:
                 space = MAX_STACK - slot["count"]
                 move = min(space, cursor_item["count"])
+
                 slot["count"] += move
                 cursor_item["count"] -= move
+
                 if cursor_item["count"] <= 0:
                     cursor_item = None
+
             else:
                 container_list[idx], cursor_item = cursor_item, slot
 
     elif button == 2:
         if cursor_item is None and slot is not None:
             half = math.ceil(slot["count"] / 2)
-            cursor_item = {"item": slot["item"], "count": half}
+
+            cursor_item = {
+                "item": slot["item"],
+                "count": half
+            }
+
             slot["count"] -= half
+
             if slot["count"] <= 0:
                 container_list[idx] = None
+
         elif cursor_item is not None:
             if slot is None:
-                container_list[idx] = {"item": cursor_item["item"], "count": 1}
+                container_list[idx] = {
+                    "item": cursor_item["item"],
+                    "count": 1
+                }
+
                 cursor_item["count"] -= 1
+
                 if cursor_item["count"] <= 0:
                     cursor_item = None
-            elif slot["item"] == cursor_item["item"] and slot["count"] < MAX_STACK:
+
+            elif (
+                slot["item"] == cursor_item["item"]
+                and slot["count"] < MAX_STACK
+            ):
                 slot["count"] += 1
                 cursor_item["count"] -= 1
+
                 if cursor_item["count"] <= 0:
                     cursor_item = None
 
     if is_crafting:
         update_crafting_recipe()
+
     refresh_inventory_ui()
 
 
-# 2x2 Crafting Grid Slots (Minecraft base coords: (98,18), (116,18), (98,36), (116,36))
-craft_coords = [(98, 18), (116, 18), (98, 36), (116, 36)]
+# Crafting Grid Slots
+craft_coords = [
+    (98, 18),
+    (116, 18),
+    (98, 36),
+    (116, 36)
+]
+
 craft_slot_els = []
+
 for i, (bx, by) in enumerate(craft_coords):
     box = make_positioned_slot(bx, by)
+
     def bind_craft(idx):
-        return create_proxy(lambda e: (e.preventDefault(), handle_slot_click(craft_grid, idx, e.button, True)))
+        return create_proxy(
+            lambda e: (
+                e.preventDefault(),
+                handle_slot_click(craft_grid, idx, e.button, True)
+            )
+        )
+
     box.addEventListener("mousedown", bind_craft(i))
     inv_panel.appendChild(box)
     craft_slot_els.append(box)
 
-# Crafting Output Slot (Minecraft base coord: (154, 28))
+
+# Crafting Output Slot
 output_slot_el = make_positioned_slot(154, 28)
+
 output_slot_el.addEventListener(
     "mousedown",
     create_proxy(lambda e: (e.preventDefault(), craft_one()))
 )
+
 inv_panel.appendChild(output_slot_el)
 
-# 36 Inventory Slots (0..8 Hotbar at y=142, 9..35 Main Storage at y=84, 102, 120)
+
+# 36 Inventory Slots
 inv_slot_els = [None] * 36
+
 for i in range(36):
     if i < 9:
         bx = 8 + i * 18
@@ -762,12 +992,20 @@ for i in range(36):
     else:
         row = (i - 9) // 9
         col = (i - 9) % 9
+
         bx = 8 + col * 18
         by = 84 + row * 18
 
     box = make_positioned_slot(bx, by)
+
     def bind_inv(idx):
-        return create_proxy(lambda e: (e.preventDefault(), handle_slot_click(inventory, idx, e.button, False)))
+        return create_proxy(
+            lambda e: (
+                e.preventDefault(),
+                handle_slot_click(inventory, idx, e.button, False)
+            )
+        )
+
     box.addEventListener("mousedown", bind_inv(i))
     inv_panel.appendChild(box)
     inv_slot_els[i] = box
@@ -798,23 +1036,33 @@ def refresh_inventory_ui():
 
 def toggle_inventory():
     global inventory_open, cursor_item
+
     inventory_open = not inventory_open
 
     if inventory_open:
         keys.clear()
         held_buttons.clear()
+
         inv_overlay.style.display = "flex"
+
         if document.pointerLockElement == renderer.domElement:
             document.exitPointerLock()
+
     else:
         if cursor_item is not None:
             give_item(cursor_item["item"], cursor_item["count"])
             cursor_item = None
+
         for i in range(4):
             if craft_grid[i] is not None:
-                give_item(craft_grid[i]["item"], craft_grid[i]["count"])
+                give_item(
+                    craft_grid[i]["item"],
+                    craft_grid[i]["count"]
+                )
                 craft_grid[i] = None
+
         update_crafting_recipe()
+
         inv_overlay.style.display = "none"
         renderer.domElement.requestPointerLock()
 
@@ -823,8 +1071,10 @@ def toggle_inventory():
 
 def select_hotbar_slot(index):
     global selected_slot
+
     selected_slot = index
     selection_el.style.left = f"{index * 60 - 1}px"
+
     refresh_inventory_ui()
 
 
@@ -834,16 +1084,18 @@ select_hotbar_slot(0)
 def on_wheel(e):
     if inventory_open:
         return
+
     e.preventDefault()
 
     if e.deltaY > 0:
         select_hotbar_slot((selected_slot + 1) % 9)
+
     elif e.deltaY < 0:
         select_hotbar_slot((selected_slot - 1) % 9)
 
 
 # ==========================================
-# 8B. COORDINATES
+# 8B. COORDINATES & PERFORMANCE
 # ==========================================
 
 coords_el = create_ui_element(
@@ -857,6 +1109,166 @@ coords_el = create_ui_element(
 )
 
 
+fps_el = create_ui_element(
+    "div",
+    "FPS: -- | SPF: -- ms",
+    "position:fixed; top:105px; left:14px; "
+    "color:white; background:rgba(0,0,0,0.55); "
+    "padding:8px 12px; border-radius:6px; "
+    "font-size:14px; font-family:monospace; "
+    "z-index:10; pointer-events:none;"
+)
+
+
+performance_recording = False
+performance_samples = []
+performance_start_iso = None
+performance_start_perf = 0.0
+download_cleanup_proxies = []
+
+
+perf_record_btn = create_ui_element(
+    "button",
+    "Start recording",
+    "position:fixed; top:150px; left:14px; "
+    "color:white; background:rgba(0,0,0,0.72); "
+    "border:1px solid rgba(255,255,255,0.35); "
+    "padding:8px 12px; border-radius:6px; "
+    "font-size:14px; font-family:monospace; "
+    "z-index:25; cursor:pointer;"
+)
+
+
+def get_performance_position():
+    feet_y = player["y"] - get_current_eye_height()
+
+    return (
+        f"{player['x']:.3f}",
+        f"{feet_y:.3f}",
+        f"{player['z']:.3f}"
+    )
+
+
+def record_performance_sample(event_name, fps_text="", spf_text=""):
+    """Stores one timestamped performance sample for the CSV export."""
+
+    if not performance_recording:
+        return
+
+    timestamp_utc = window.Date.new().toISOString()
+
+    elapsed_seconds = (
+        float(window.performance.now()) - performance_start_perf
+    ) / 1000.0
+
+    x, y, z = get_performance_position()
+
+    performance_samples.append((
+        event_name,
+        timestamp_utc,
+        f"{elapsed_seconds:.3f}",
+        fps_text,
+        spf_text,
+        x,
+        y,
+        z
+    ))
+
+
+def download_performance_csv():
+    """Downloads the current recording as a CSV spreadsheet."""
+
+    lines = [
+        "event,timestamp_utc,elapsed_seconds,fps,spf_ms,x,y,z"
+    ]
+
+    for sample in performance_samples:
+        lines.append(",".join(str(value) for value in sample))
+
+    csv_text = "\n".join(lines) + "\n"
+
+    blob = window.Blob.new(
+        to_js([csv_text]),
+        js_obj({"type": "text/csv;charset=utf-8"})
+    )
+
+    download_url = window.URL.createObjectURL(blob)
+
+    filename_stamp = (
+        performance_start_iso
+        .replace("-", "")
+        .replace(":", "")
+        .replace(".", "")
+        .replace("T", "-")
+        .replace("Z", "")
+    )
+
+    download_link = document.createElement("a")
+    download_link.href = download_url
+    download_link.download = (
+        f"minecraft2-performance-{filename_stamp}.csv"
+    )
+
+    document.body.appendChild(download_link)
+    download_link.click()
+    download_link.remove()
+
+    def cleanup_download_url():
+        window.URL.revokeObjectURL(download_url)
+
+        if cleanup_proxy in download_cleanup_proxies:
+            download_cleanup_proxies.remove(cleanup_proxy)
+
+    cleanup_proxy = create_proxy(cleanup_download_url)
+    download_cleanup_proxies.append(cleanup_proxy)
+
+    window.setTimeout(cleanup_proxy, 1000)
+
+
+def toggle_performance_recording(event=None):
+    global performance_recording
+    global performance_samples, performance_start_iso
+    global performance_start_perf
+
+    if not performance_recording:
+        performance_samples = []
+        performance_recording = True
+
+        performance_start_iso = window.Date.new().toISOString()
+        performance_start_perf = float(window.performance.now())
+
+        record_performance_sample("START")
+
+        perf_record_btn.textContent = "Stop & Download CSV"
+        perf_record_btn.style.background = "rgba(120,35,35,0.9)"
+
+        return
+
+    record_performance_sample(
+        "STOP",
+        f"{fps_value:.2f}",
+        f"{spf_value:.2f}"
+    )
+
+    performance_recording = False
+
+    perf_record_btn.textContent = "Start recording"
+    perf_record_btn.style.background = "rgba(0,0,0,0.72)"
+
+    download_performance_csv()
+
+
+perf_record_btn.addEventListener(
+    "click",
+    create_proxy(toggle_performance_recording)
+)
+
+perf_record_btn.addEventListener(
+    "mousedown",
+    create_proxy(lambda e: e.stopPropagation())
+)
+
+
 # ==========================================
 # 9. FULLSCREEN & INPUT
 # ==========================================
@@ -864,11 +1276,14 @@ coords_el = create_ui_element(
 def toggle_fullscreen(event=None):
     if not document.fullscreenElement:
         document.documentElement.requestFullscreen()
+
         if hasattr(window.navigator, "keyboard"):
             window.navigator.keyboard.lock(to_js(["Escape"]))
+
     else:
         if hasattr(window.navigator, "keyboard"):
             window.navigator.keyboard.unlock()
+
         document.exitFullscreen()
 
 
@@ -894,14 +1309,15 @@ def on_keydown(e):
 
     keys.add(e.code)
 
-    # Hotbar selection.
     if e.code.startswith("Digit"):
         number = int(e.code[5:])
+
         if 1 <= number <= 9:
             select_hotbar_slot(number - 1)
 
     elif e.code.startswith("Numpad"):
         number = int(e.code[6:])
+
         if 1 <= number <= 9:
             select_hotbar_slot(number - 1)
 
@@ -986,7 +1402,9 @@ def perform_block_action(button):
 
     if button == 0:
         broken_type = world_blocks.get((bx, by, bz))
+
         remove_block(bx, by, bz)
+
         if broken_type is not None:
             give_item(broken_type, 1)
 
@@ -1004,15 +1422,14 @@ def perform_block_action(button):
             player["z"]
         )
 
-        if not box_intersects_block(
-            player_box, nx, ny, nz
-        ):
+        if not box_intersects_block(player_box, nx, ny, nz):
             add_block(
                 nx,
                 ny,
                 nz,
                 player["selected_block"]
             )
+
             consume_selected_item()
 
 
@@ -1081,11 +1498,27 @@ window.addEventListener("resize", create_proxy(on_resize))
 # ==========================================
 
 def update_physics(dt):
-    speed = CONFIG["walk_speed"] * 60 * dt
+    # Keep physics stable when the browser has a slow frame.
+    dt = max(0.0, min(dt, 0.05))
+
+    wants_crouch = (
+        "ShiftLeft" in keys
+        or "ShiftRight" in keys
+    )
+
+    set_crouching(wants_crouch)
+
+    # Crouching slows grounded movement, not mid-air control.
+    speed_multiplier = (
+        CROUCH_SPEED_MULTIPLIER
+        if player["crouching"] and player["grounded"]
+        else 1.0
+    )
+
+    speed = CONFIG["walk_speed"] * 60 * dt * speed_multiplier
 
     forward_x = -math.sin(player["yaw"])
     forward_z = -math.cos(player["yaw"])
-
     right_x = math.cos(player["yaw"])
     right_z = -math.sin(player["yaw"])
 
@@ -1113,70 +1546,186 @@ def update_physics(dt):
         dx = (dx / length) * speed
         dz = (dz / length) * speed
 
-    # Horizontal collision.
-    if not collides_with_world(
-        player["x"] + dx,
-        player["y"],
-        player["z"]
-    ):
-        player["x"] += dx
-
-    if not collides_with_world(
+    # Confirm floor contact before movement.
+    support_y = get_floor_support_y(
         player["x"],
         player["y"],
-        player["z"] + dz
-    ):
-        player["z"] += dz
+        player["z"]
+    )
 
-    # Jump.
+    if player["grounded"] and player["vy"] <= 0:
+        if support_y is None:
+            player["grounded"] = False
+        else:
+            player["y"] = (
+                support_y + 0.5 + get_current_eye_height()
+            )
+            player["vy"] = 0.0
+
+    def can_move_to(candidate_x, candidate_z):
+        """Checks collision and crouch support before accepting movement."""
+
+        if collides_with_world(
+            candidate_x,
+            player["y"],
+            candidate_z
+        ):
+            return False
+
+        if not (player["crouching"] and player["grounded"]):
+            return True
+
+        current_support = get_ground_support_fraction(
+            player["x"],
+            player["y"],
+            player["z"]
+        )
+
+        candidate_support = get_ground_support_fraction(
+            candidate_x,
+            player["y"],
+            candidate_z
+        )
+
+        # Recover gracefully if support is already nearly zero.
+        if current_support <= 0.000001:
+            return True
+
+        # Normally, never move past the minimum support threshold.
+        if current_support >= CROUCH_MIN_SUPPORT_FRACTION:
+            return (
+                candidate_support
+                >= CROUCH_MIN_SUPPORT_FRACTION - 0.000001
+            )
+
+        # If already below the threshold, don't lose any more support.
+        return candidate_support >= current_support - 0.000001
+
+    # Move in small diagonal steps first.
+    # If blocked, try each axis separately to allow wall/corner sliding.
+    move_distance = max(abs(dx), abs(dz))
+
+    if move_distance > 0:
+        steps = max(1, math.ceil(move_distance / 0.05))
+
+        step_x = dx / steps
+        step_z = dz / steps
+
+        for _ in range(steps):
+            candidate_x = player["x"] + step_x
+            candidate_z = player["z"] + step_z
+
+            # Try moving on both axes together.
+            if can_move_to(candidate_x, candidate_z):
+                player["x"] = candidate_x
+                player["z"] = candidate_z
+                continue
+
+            moved = False
+
+            # If diagonal movement is blocked, try X.
+            if abs(step_x) > 0.0000001:
+                candidate_x = player["x"] + step_x
+
+                if can_move_to(candidate_x, player["z"]):
+                    player["x"] = candidate_x
+                    moved = True
+
+            # Then try Z, using the possibly updated X position.
+            if abs(step_z) > 0.0000001:
+                candidate_z = player["z"] + step_z
+
+                if can_move_to(player["x"], candidate_z):
+                    player["z"] = candidate_z
+                    moved = True
+
+            if not moved:
+                break
+
+    # Re-check floor contact after movement.
+    if player["grounded"] and player["vy"] <= 0:
+        support_y = get_floor_support_y(
+            player["x"],
+            player["y"],
+            player["z"]
+        )
+
+        if support_y is None:
+            player["grounded"] = False
+        else:
+            player["y"] = (
+                support_y + 0.5 + get_current_eye_height()
+            )
+            player["vy"] = 0.0
+
+    # Jump only from a confirmed grounded state.
     if "Space" in keys and player["grounded"]:
         player["vy"] = CONFIG["jump_force"] * 60
         player["grounded"] = False
 
-    gravity = CONFIG["gravity"] * 3600
+    # Apply gravity only while airborne.
+    if not player["grounded"]:
+        gravity = CONFIG["gravity"] * 3600
 
-    dy = (
-        player["vy"] * dt
-        - 0.5 * gravity * dt * dt
-    )
+        current_vy = player["vy"]
+        dy = current_vy * dt - 0.5 * gravity * dt * dt
+        next_vy = current_vy - gravity * dt
 
-    next_y = player["y"] + dy
+        vertical_steps = max(1, math.ceil(abs(dy) / 0.20))
+        vertical_step = dy / vertical_steps
 
-    # Vertical collision.
-    if not collides_with_world(
-        player["x"],
-        next_y,
-        player["z"]
-    ):
-        player["y"] = next_y
-        player["vy"] -= gravity * dt
-        player["grounded"] = False
+        blocked = False
 
-    else:
-        if player["vy"] < 0:
-            # Falling into the floor: snap feet to top of the block below.
-            feet_y = player["y"] - EYE_HEIGHT
-            ground_block_y = math.floor(feet_y + dy + 0.5)
-            player["y"] = ground_block_y + 0.5 + EYE_HEIGHT
-            player["grounded"] = True
-        else:
-            # Moving up into a ceiling: stop upward momentum only.
-            player["vy"] = 0.0
+        for _ in range(vertical_steps):
+            candidate_y = player["y"] + vertical_step
 
-        player["vy"] = 0.0
+            if collides_with_world(
+                player["x"],
+                candidate_y,
+                player["z"]
+            ):
+                blocked = True
 
-    # Always allow jumping if feet are resting on a block (within 0.05 tolerance).
-    if collides_with_world(
-        player["x"],
-        player["y"] - 0.05,
-        player["z"]
-    ):
-        player["grounded"] = True
-        
+                if vertical_step < 0:
+                    feet_next = (
+                        player["y"]
+                        - get_current_eye_height()
+                        + vertical_step
+                    )
+
+                    ground_block_y = math.floor(
+                        feet_next + 0.5 - 0.000001
+                    )
+
+                    player["y"] = (
+                        ground_block_y
+                        + 0.5
+                        + get_current_eye_height()
+                    )
+
+                    player["vy"] = 0.0
+                    player["grounded"] = True
+
+                else:
+                    # Hit a ceiling: stop upward momentum.
+                    player["vy"] = 0.0
+
+                break
+
+            player["y"] = candidate_y
+
+        if not blocked:
+            player["vy"] = next_vy
+            player["grounded"] = False
+
     # Respawn.
     if player["y"] < -15:
+        player["crouching"] = False
+
         player["x"], player["y"], player["z"] = find_safe_spawn(
-            0.0, 5.0, 0.0
+            0.0,
+            5.0,
+            0.0
         )
 
         player["vy"] = 0.0
@@ -1197,37 +1746,38 @@ def update_day_night(dt):
 
     day_time = (day_time + dt / CONFIG["day_length"]) % 1.0
 
-    # Smooth solar arc: +1.0 at noon (0.25), 0.0 at horizon (0.0 & 0.5), -1.0 at midnight (0.75)
     angle = day_time * math.tau
     sun_height = math.sin(angle)
 
-    # Orbit the sun smoothly around the world
     sun.position.set(
         math.cos(angle) * 50,
         sun_height * 50,
         15
     )
 
-    # Smooth twilight fade between sun_height -0.25 (deep night) and +0.25 (full day)
-    daylight = max(0.0, min(1.0, (sun_height + 0.25) / 0.5))
-    # Smoothstep curve eliminates harsh linear snapping
+    daylight = max(
+        0.0,
+        min(1.0, (sun_height + 0.25) / 0.5)
+    )
+
     daylight = daylight * daylight * (3.0 - 2.0 * daylight)
 
-    # Sun light turns completely off below the horizon so sides darken at night
     sun_factor = max(0.0, min(1.0, sun_height / 0.2))
 
     ambient.intensity = (
         CONFIG["night_ambient"]
         + (CONFIG["day_ambient"] - CONFIG["night_ambient"]) * daylight
     )
+
     sun.intensity = (
         CONFIG["night_sun"]
         + (CONFIG["day_sun"] - CONFIG["night_sun"]) * sun_factor
     )
 
-    # Sky color transitions: Night -> Sunset orange -> Day blue
     horizon_glow = max(0.0, 1.0 - abs(sun_height) * 4.0)
+
     sky_color = NIGHT_SKY.clone().lerp(DAY_SKY, daylight)
+
     if horizon_glow > 0:
         sky_color.lerp(SUNSET_SKY, horizon_glow * 0.45)
 
@@ -1241,9 +1791,16 @@ def update_day_night(dt):
 
 previous_timestamp = None
 
+fps_last_timestamp = None
+fps_frame_count = 0
+fps_value = 0.0
+spf_value = 0.0
+
 
 def animate(timestamp):
     global previous_timestamp, block_action_timer
+    global fps_last_timestamp, fps_frame_count
+    global fps_value, spf_value
 
     if previous_timestamp is None:
         dt = 1 / 60
@@ -1251,13 +1808,41 @@ def animate(timestamp):
         dt = (timestamp - previous_timestamp) / 1000
 
     previous_timestamp = timestamp
+
+    # Measure frame performance.
+    fps_frame_count += 1
+
+    if fps_last_timestamp is None:
+        fps_last_timestamp = timestamp
+
+    fps_elapsed = timestamp - fps_last_timestamp
+
+    if fps_elapsed >= 1000:
+        fps_value = fps_frame_count * 1000 / fps_elapsed
+        spf_value = fps_elapsed / fps_frame_count
+
+        fps_el.textContent = (
+            f"FPS: {fps_value:.1f} | "
+            f"SPF: {spf_value:.2f} ms"
+        )
+
+        if performance_recording:
+            record_performance_sample(
+                "SAMPLE",
+                f"{fps_value:.2f}",
+                f"{spf_value:.2f}"
+            )
+
+        fps_frame_count = 0
+        fps_last_timestamp = timestamp
+
     dt = min(dt, 0.05)
 
     update_day_night(dt)
     update_physics(dt)
 
     # Update coordinates.
-    feet_y = player["y"] - EYE_HEIGHT
+    feet_y = player["y"] - get_current_eye_height()
 
     coords_el.textContent = (
         f"XYZ: {math.floor(player['x'])}, "
@@ -1273,6 +1858,7 @@ def animate(timestamp):
             button = 0 if 0 in held_buttons else 2
             perform_block_action(button)
             block_action_timer = Block_Action_delay
+
     else:
         block_action_timer = 0.0
 
@@ -1289,8 +1875,10 @@ def animate(timestamp):
 
     if target is not None:
         hit, bx, by, bz = target
+
         outline.position.set(bx, by, bz)
         outline.visible = True
+
     else:
         outline.visible = False
 
